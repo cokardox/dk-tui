@@ -1,0 +1,12 @@
+{
+  "scan_dirs": [
+    "~/docker_projects",
+    "~/projects"
+  ],
+  "remote_hosts": {
+    "ejemplo-srv": "usuario@mi-servidor"
+  },
+  "custom_hooks": {},
+  "vpn_status_cmd": [],
+  "skip_dirs": []
+}

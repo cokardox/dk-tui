@@ -1,0 +1,1288 @@
+#!/usr/bin/env python3
+"""
+dk - Visor de Terminal de Contenedores Docker (dk-tui) + integración Lazydocker.
+
+Agrupa contenedores por proyecto Docker Compose (colapsables con Enter),
+agrega consumo en vivo de CPU y RAM por proyecto y por contenedor, descubre
+proyectos detenidos (down) en tus directorios configurados y permite abrir
+lazydocker en cualquier momento con la tecla [z].
+
+Configuración personal opcional (nunca versionada): ~/.config/dk/config.json
+
+Uso:
+  dk                  Abre la interfaz interactiva en este equipo
+  dk --once | -1      Muestra tabla compacta por consola y sale
+  dk -a               Inicia filtrando solo proyectos activos
+  dk <host-ssh>       Abre dk remotamente en un servidor por SSH
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.0.0"
+
+CONFIG_PATH = Path.home() / ".config" / "dk" / "config.json"
+
+DEFAULT_SCAN_DIRS = [
+    Path.home() / "docker_projects",
+    Path.home() / "docker",
+    Path.home() / "projects",
+]
+
+SKIP_DIR_NAMES = {
+    ".git",
+    "node_modules",
+    "data",
+    "volumes",
+    "backups",
+    "backup",
+    "app",
+    "src",
+    "dist",
+    "build",
+    "docs",
+    "screenshots",
+    "upload",
+    "uploads",
+    "venv",
+    ".venv",
+    "__pycache__",
+    "docker-tls",
+}
+
+COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+
+
+# ---------------------------------------------------------------------------
+# User configuration loader (~/.config/dk/config.json)
+# ---------------------------------------------------------------------------
+@dataclass
+class DkConfig:
+    scan_dirs: list[Path] = field(default_factory=list)
+    remote_hosts: dict[str, str] = field(default_factory=dict)
+    custom_hooks: dict[str, str] = field(default_factory=dict)
+    vpn_status_cmd: list[str] = field(default_factory=list)
+    skip_dirs: set[str] = field(default_factory=lambda: set(SKIP_DIR_NAMES))
+
+
+def load_config() -> DkConfig:
+    cfg = DkConfig()
+    raw: dict[str, Any] = {}
+    if safe_exists(CONFIG_PATH):
+        try:
+            loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        except Exception:
+            raw = {}
+
+    env_dir = os.environ.get("DK_PROJECTS_DIR", "").strip()
+    if env_dir:
+        for p in env_dir.split(":"):
+            if p.strip():
+                cfg.scan_dirs.append(Path(p.strip()).expanduser())
+
+    for entry in raw.get("scan_dirs", []):
+        if isinstance(entry, str) and entry.strip():
+            cfg.scan_dirs.append(Path(entry.strip()).expanduser())
+
+    if not cfg.scan_dirs:
+        cfg.scan_dirs.extend(DEFAULT_SCAN_DIRS)
+
+    rh = raw.get("remote_hosts", {})
+    if isinstance(rh, dict):
+        for k, v in rh.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                cfg.remote_hosts[k.strip().lower()] = v.strip()
+
+    hooks = raw.get("custom_hooks", {})
+    if isinstance(hooks, dict):
+        for k, v in hooks.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                cfg.custom_hooks[k.strip()] = str(Path(v.strip()).expanduser())
+
+    vcmd = raw.get("vpn_status_cmd", [])
+    if isinstance(vcmd, list) and all(isinstance(x, str) for x in vcmd):
+        cfg.vpn_status_cmd = vcmd
+
+    extra_skip = raw.get("skip_dirs", [])
+    if isinstance(extra_skip, list):
+        for d in extra_skip:
+            if isinstance(d, str) and d.strip():
+                cfg.skip_dirs.add(d.strip())
+
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Data models
+# ---------------------------------------------------------------------------
+@dataclass
+class ContainerInfo:
+    cid: str
+    name: str
+    state: str
+    status: str
+    ports_raw: str
+    ports_short: list[str]
+    project: str
+    service: str
+    config_file: str
+    working_dir: str
+    networks: str
+    cpu_pct: float = 0.0
+    mem_bytes: int = 0
+    has_stats: bool = False
+
+    @property
+    def is_running(self) -> bool:
+        return self.state.lower() == "running"
+
+    @property
+    def health(self) -> str:
+        low = self.status.lower()
+        if "(healthy)" in low:
+            return "healthy"
+        if "(unhealthy)" in low:
+            return "unhealthy"
+        if "(health: starting)" in low or "(starting)" in low:
+            return "starting"
+        return self.state.lower()
+
+
+@dataclass
+class ProjectInfo:
+    name: str
+    display_name: str
+    config_file: str = ""
+    working_dir: str = ""
+    containers: list[ContainerInfo] = field(default_factory=list)
+    declared_services: int = 0
+    declared_ports: list[str] = field(default_factory=list)
+    is_standalone: bool = False
+    is_host_net: bool = False
+
+    @property
+    def running_count(self) -> int:
+        return sum(1 for c in self.containers if c.is_running)
+
+    @property
+    def total_count(self) -> int:
+        if self.containers:
+            return max(len(self.containers), self.declared_services)
+        return self.declared_services
+
+    @property
+    def status_kind(self) -> str:
+        if self.running_count > 0:
+            if self.running_count >= self.total_count:
+                return "running"
+            return "partial"
+        if self.containers:
+            return "stopped"
+        return "down"
+
+    @property
+    def status_label(self) -> str:
+        kind = self.status_kind
+        if kind == "running":
+            return "ACTIVO"
+        if kind == "partial":
+            return "PARCIAL"
+        if kind == "stopped":
+            return "DETENIDO"
+        return "APAGADO"
+
+    @property
+    def cpu_pct(self) -> float:
+        return sum(c.cpu_pct for c in self.containers if c.is_running)
+
+    @property
+    def mem_bytes(self) -> int:
+        return sum(c.mem_bytes for c in self.containers if c.is_running)
+
+    @property
+    def has_stats(self) -> bool:
+        return any(c.has_stats for c in self.containers if c.is_running)
+
+    @property
+    def ports_summary(self) -> str:
+        ports: list[str] = []
+        seen: set[str] = set()
+        for c in self.containers:
+            for p in c.ports_short:
+                if p not in seen:
+                    seen.add(p)
+                    ports.append(p)
+        if not ports and self.declared_ports:
+            for p in self.declared_ports:
+                if p not in seen:
+                    seen.add(p)
+                    ports.append(p)
+        if not ports:
+            return "-"
+        txt = " ".join(ports[:4])
+        if len(ports) > 4:
+            txt += f" +{len(ports) - 4}"
+        return txt
+
+    def origin_short(self, scan_dirs: list[Path]) -> str:
+        if self.is_standalone:
+            if len(self.containers) == 1:
+                return self.containers[0].name
+            return "sin compose"
+        src = self.working_dir or (str(Path(self.config_file).parent) if self.config_file else "")
+        if not src:
+            return "-"
+        prefixes = [str(d.expanduser()).rstrip("/") + "/" for d in scan_dirs]
+        prefixes.append(str(Path.home()).rstrip("/") + "/")
+        for prefix in prefixes:
+            if src.startswith(prefix):
+                rel = src[len(prefix):]
+                return rel or Path(src).name
+        return src
+
+
+@dataclass
+class HostSnapshot:
+    hostname: str = ""
+    cpu_pct: float = 0.0
+    mem_used_bytes: int = 0
+    mem_total_bytes: int = 0
+    disk_used_bytes: int = 0
+    disk_total_bytes: int = 0
+    vpn_summary: str = ""
+    docker_error: str = ""
+    projects: list[ProjectInfo] = field(default_factory=list)
+    updated_at: float = 0.0
+    stats_loaded: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Helpers: safe fs, size, ports, host metrics, compose parsing
+# ---------------------------------------------------------------------------
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)\s*$")
+_UNIT_MULT = {
+    "b": 1,
+    "kb": 1000,
+    "kib": 1024,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "gb": 1000**3,
+    "gib": 1024**3,
+    "tb": 1000**4,
+    "tib": 1024**4,
+}
+
+
+def safe_exists(p: Path) -> bool:
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
+
+def safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def parse_size_bytes(raw: str) -> int:
+    m = _SIZE_RE.match(raw)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    return int(val * _UNIT_MULT.get(unit, 1))
+
+
+def format_bytes(num: int) -> str:
+    if num <= 0:
+        return "0 B"
+    gib = 1024**3
+    mib = 1024**2
+    kib = 1024
+    if num >= gib:
+        return f"{num / gib:.2f} GiB"
+    if num >= mib:
+        return f"{num / mib:.0f} MiB"
+    if num >= kib:
+        return f"{num / kib:.0f} KiB"
+    return f"{num} B"
+
+
+def parse_published_ports(ports_raw: str) -> list[str]:
+    if not ports_raw:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for part in ports_raw.split(","):
+        part = part.strip()
+        if "->" not in part:
+            continue
+        left = part.split("->", 1)[0].strip()
+        m = re.search(r":(\d+(?:-\d+)?)$", left)
+        if not m:
+            continue
+        port_token = ":" + m.group(1)
+        if port_token not in seen:
+            seen.add(port_token)
+            found.append(port_token)
+    return found
+
+
+def parse_compose_metadata(compose_path: Path) -> tuple[str, int, list[str], bool]:
+    """Extract project name, service count, declared host ports, and host-network flag."""
+    proj_name = ""
+    services_count = 0
+    ports: list[str] = []
+    is_host = False
+    try:
+        lines = compose_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "", 0, [], False
+
+    in_services = False
+    service_indent: int | None = None
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not line[0].isspace():
+            if stripped.startswith("name:"):
+                proj_name = stripped.split(":", 1)[1].strip().strip("'\"")
+            in_services = stripped == "services:"
+            service_indent = None
+            continue
+
+        if in_services:
+            indent = len(line) - len(line.lstrip(" "))
+            if service_indent is None and stripped.endswith(":"):
+                service_indent = indent
+            if service_indent is not None and indent == service_indent and re.match(r"^[A-Za-z0-9_.-]+:\s*$", stripped):
+                services_count += 1
+
+        if "network_mode:" in stripped and "host" in stripped:
+            is_host = True
+
+        m_env = re.search(r"(?:UPTIME_KUMA_PORT|APP_PORT|PORT)\s*[:=]\s*['\"]?(\d{2,5})['\"]?", stripped)
+        if m_env:
+            tok = f":{m_env.group(1)}"
+            if tok not in ports:
+                ports.append(tok)
+
+        m_map = re.search(r"-\s*['\"]?(?:\$\{[^}:]+:-(\d{2,5})\}|(?:\d+\.\d+\.\d+\.\d+:)?(\d{2,5})):\d+", stripped)
+        if m_map:
+            pnum = m_map.group(1) or m_map.group(2)
+            if pnum:
+                tok = f":{pnum}"
+                if tok not in ports:
+                    ports.append(tok)
+
+    if is_host and ports:
+        ports = [f"{p}(host)" for p in ports[:2]]
+    elif is_host and not ports and "uptime-kuma" in compose_path.parent.name.lower():
+        ports = [":3001(host)"]
+
+    if not proj_name:
+        proj_name = re.sub(r"[^a-z0-9_-]+", "-", compose_path.parent.name.lower()).strip("-") or compose_path.parent.name.lower()
+
+    return proj_name, services_count, ports, is_host
+
+
+def discover_compose_files(cfg: DkConfig) -> list[Path]:
+    found: list[Path] = []
+    seen_real: set[Path] = set()
+
+    for root in cfg.scan_dirs:
+        if not safe_exists(root) or not safe_is_dir(root):
+            continue
+        base_depth = len(root.parts)
+        for cur_root, dirnames, filenames in os.walk(root):
+            cur_path = Path(cur_root)
+            depth = len(cur_path.parts) - base_depth
+            dirnames[:] = [
+                d for d in dirnames
+                if not d.startswith(".") and d not in cfg.skip_dirs
+            ]
+            if depth >= 3:
+                dirnames[:] = []
+
+            for cname in COMPOSE_FILENAMES:
+                if cname in filenames:
+                    try:
+                        fpath = (cur_path / cname).resolve()
+                    except OSError:
+                        continue
+                    if fpath not in seen_real:
+                        seen_real.add(fpath)
+                        found.append(fpath)
+                    break
+
+    return found
+
+
+def read_cpu_times() -> tuple[int, int]:
+    try:
+        first = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        nums = [int(x) for x in first.split()[1:]]
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        return idle, total
+    except Exception:
+        return 0, 0
+
+
+def read_mem_usage() -> tuple[int, int]:
+    try:
+        info: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                info[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        total = info.get("MemTotal", 0)
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        return max(0, total - avail), total
+    except Exception:
+        return 0, 0
+
+
+def read_vpn_summary() -> str:
+    """Detect active non-Tailscale VPN tunnel interfaces generically."""
+    parts: list[str] = []
+    try:
+        res = subprocess.run(["ip", "-4", "-br", "addr"], capture_output=True, text=True, timeout=2)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                cols = line.split()
+                if len(cols) >= 3:
+                    iface = cols[0].split("@", 1)[0]
+                    ip_addr = cols[2].split("/", 1)[0]
+                    if iface.startswith("tailscale"):
+                        continue
+                    if iface.startswith(("vpn", "tun", "gpd", "cscotun", "wg")):
+                        parts.append(f"{iface.upper()} ON ({ip_addr})")
+    except Exception:
+        pass
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Docker collector (fast ps + background stats)
+# ---------------------------------------------------------------------------
+class DockerMonitor:
+    def __init__(self, cfg: DkConfig) -> None:
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._snapshot = HostSnapshot(hostname=socket.gethostname())
+        self._prev_cpu = read_cpu_times()
+        self._stats_cache: dict[str, tuple[float, int]] = {}
+        self._stats_loaded = False
+        self._stop_event = threading.Event()
+        self._compose_files = discover_compose_files(cfg)
+        self._thread: threading.Thread | None = None
+
+    def get_snapshot(self) -> HostSnapshot:
+        with self._lock:
+            return self._snapshot
+
+    def refresh_fast(self, fetch_stats: bool = False) -> HostSnapshot:
+        if fetch_stats:
+            self._collect_stats()
+        snap = self._build_snapshot()
+        with self._lock:
+            self._snapshot = snap
+        return snap
+
+    def start_background(self, interval: float = 4.0) -> None:
+        self._stop_event.clear()
+
+        def worker() -> None:
+            while not self._stop_event.is_set():
+                self._collect_stats()
+                snap = self._build_snapshot()
+                with self._lock:
+                    self._snapshot = snap
+                self._stop_event.wait(interval)
+
+        self._thread = threading.Thread(target=worker, daemon=True)
+        self._thread.start()
+
+    def stop_background(self) -> None:
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _collect_stats(self) -> None:
+        try:
+            res = subprocess.run(
+                [
+                    "docker",
+                    "stats",
+                    "--no-stream",
+                    "--format",
+                    "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                new_cache: dict[str, tuple[float, int]] = {}
+                for line in res.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) < 3:
+                        continue
+                    cid = parts[0].strip()
+                    cpu_str = parts[1].strip().rstrip("%")
+                    mem_left = parts[2].split("/", 1)[0].strip()
+                    try:
+                        cpu_val = float(cpu_str)
+                    except ValueError:
+                        cpu_val = 0.0
+                    mem_val = parse_size_bytes(mem_left)
+                    new_cache[cid] = (cpu_val, mem_val)
+                with self._lock:
+                    self._stats_cache = new_cache
+                    self._stats_loaded = True
+        except Exception:
+            pass
+
+    def _build_snapshot(self) -> HostSnapshot:
+        idle2, total2 = read_cpu_times()
+        idle1, total1 = self._prev_cpu
+        self._prev_cpu = (idle2, total2)
+        dt = total2 - total1
+        di = idle2 - idle1
+        cpu_pct = max(0.0, min(100.0, 100.0 * (dt - di) / dt)) if dt > 0 else 0.0
+
+        mem_used, mem_total = read_mem_usage()
+        du = shutil.disk_usage("/")
+        vpn_summary = read_vpn_summary()
+
+        snap = HostSnapshot(
+            hostname=socket.gethostname(),
+            cpu_pct=cpu_pct,
+            mem_used_bytes=mem_used,
+            mem_total_bytes=mem_total,
+            disk_used_bytes=du.used,
+            disk_total_bytes=du.total,
+            vpn_summary=vpn_summary,
+            updated_at=time.time(),
+            stats_loaded=self._stats_loaded,
+        )
+
+        fmt = (
+            '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Ports}}\t'
+            '{{.Label "com.docker.compose.project"}}\t'
+            '{{.Label "com.docker.compose.project.config_files"}}\t'
+            '{{.Label "com.docker.compose.project.working_dir"}}\t'
+            '{{.Label "com.docker.compose.service"}}\t'
+            '{{.Networks}}'
+        )
+        try:
+            res = subprocess.run(
+                ["docker", "ps", "-a", "--format", fmt],
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
+        except FileNotFoundError:
+            snap.docker_error = "Docker CLI no encontrado en este equipo."
+            return snap
+        except Exception as exc:
+            snap.docker_error = f"Error consultando Docker: {exc}"
+            return snap
+
+        if res.returncode != 0:
+            err_raw = (res.stderr or res.stdout).strip()
+            snap.docker_error = err_raw.splitlines()[-1] if err_raw else "Docker devolvió error."
+            return snap
+
+        with self._lock:
+            stats_cache = dict(self._stats_cache)
+
+        projects_map: dict[str, ProjectInfo] = {}
+        config_to_proj: dict[str, str] = {}
+
+        for line in res.stdout.splitlines():
+            cols = line.split("\t")
+            if len(cols) < 10:
+                continue
+            cid, name, state, status, ports_raw, proj, cfg_files, work_dir, service, networks = [c.strip() for c in cols[:10]]
+            cfg_first = cfg_files.split(",", 1)[0].strip() if cfg_files else ""
+
+            ports_short = parse_published_ports(ports_raw)
+            if networks == "host" and not ports_short and cfg_first and safe_exists(Path(cfg_first)):
+                _, _, decl_ports, _ = parse_compose_metadata(Path(cfg_first))
+                ports_short = decl_ports
+
+            stat_hit = stats_cache.get(cid) or stats_cache.get(cid[:12])
+            cinfo = ContainerInfo(
+                cid=cid,
+                name=name,
+                state=state,
+                status=status,
+                ports_raw=ports_raw,
+                ports_short=ports_short,
+                project=proj,
+                service=service,
+                config_file=cfg_first,
+                working_dir=work_dir,
+                networks=networks,
+                cpu_pct=stat_hit[0] if stat_hit else 0.0,
+                mem_bytes=stat_hit[1] if stat_hit else 0,
+                has_stats=stat_hit is not None,
+            )
+
+            key = proj if proj else "__standalone__"
+            if key not in projects_map:
+                projects_map[key] = ProjectInfo(
+                    name=key,
+                    display_name="[sueltos]" if key == "__standalone__" else proj,
+                    config_file=cfg_first,
+                    working_dir=work_dir,
+                    is_standalone=(key == "__standalone__"),
+                    is_host_net=(networks == "host"),
+                )
+            pinfo = projects_map[key]
+            pinfo.containers.append(cinfo)
+            if not pinfo.config_file and cfg_first:
+                pinfo.config_file = cfg_first
+            if not pinfo.working_dir and work_dir:
+                pinfo.working_dir = work_dir
+            if networks == "host":
+                pinfo.is_host_net = True
+            if cfg_first:
+                try:
+                    config_to_proj[str(Path(cfg_first).resolve())] = key
+                except OSError:
+                    config_to_proj[cfg_first] = key
+
+        for cf in self._compose_files:
+            cf_str = str(cf)
+            proj_name, svc_count, decl_ports, is_host = parse_compose_metadata(cf)
+            existing_key = config_to_proj.get(cf_str)
+            if not existing_key and proj_name in projects_map:
+                existing_key = proj_name
+
+            if existing_key and existing_key in projects_map:
+                p = projects_map[existing_key]
+                p.declared_services = max(p.declared_services, svc_count)
+                if not p.declared_ports and decl_ports:
+                    p.declared_ports = decl_ports
+                if is_host:
+                    p.is_host_net = True
+                continue
+
+            if svc_count <= 0:
+                continue
+
+            key = proj_name
+            if key in projects_map:
+                key = f"{proj_name}-{cf.parent.name.lower()}"
+            projects_map[key] = ProjectInfo(
+                name=key,
+                display_name=key,
+                config_file=cf_str,
+                working_dir=str(cf.parent),
+                declared_services=svc_count,
+                declared_ports=decl_ports,
+                is_host_net=is_host,
+            )
+
+        for p in projects_map.values():
+            p.containers.sort(key=lambda c: (not c.is_running, c.name.lower()))
+
+        rank = {"running": 0, "partial": 1, "stopped": 2, "down": 3}
+        projects = sorted(
+            projects_map.values(),
+            key=lambda p: (rank.get(p.status_kind, 9), p.is_standalone, p.display_name.lower()),
+        )
+        snap.projects = projects
+        return snap
+
+
+# ---------------------------------------------------------------------------
+# Action runner (Compose, container, optional custom hooks, lazydocker)
+# ---------------------------------------------------------------------------
+def find_lazydocker() -> str | None:
+    found = shutil.which("lazydocker")
+    if found:
+        return found
+    for cand in (Path.home() / ".local" / "bin" / "lazydocker", Path("/usr/local/bin/lazydocker")):
+        if safe_exists(cand) and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def build_action_command(
+    action: str,
+    proj: ProjectInfo,
+    container: ContainerInfo | None,
+    cfg: DkConfig,
+) -> tuple[list[str] | None, str]:
+    """Return (command_argv, human_description)."""
+    # Optional custom hook defined in ~/.config/dk/config.json
+    hook_bin = cfg.custom_hooks.get(proj.name)
+    if container is None and hook_bin and safe_exists(Path(hook_bin)):
+        if action == "up":
+            return [hook_bin, "start"], f"Iniciar {proj.display_name} (hook)"
+        if action == "stop":
+            return [hook_bin, "stop"], f"Detener {proj.display_name} (hook)"
+        if action == "restart":
+            return [hook_bin, "restart"], f"Reiniciar {proj.display_name} (hook)"
+
+    if container is not None:
+        cname = container.name
+        if action == "up":
+            return ["docker", "start", cname], f"Iniciar contenedor {cname}"
+        if action == "stop":
+            return ["docker", "stop", cname], f"Detener contenedor {cname}"
+        if action == "restart":
+            return ["docker", "restart", cname], f"Reiniciar contenedor {cname}"
+        if action == "logs":
+            return ["docker", "logs", "-f", "--tail", "120", cname], f"Logs de {cname}"
+        return None, ""
+
+    has_cfg = bool(proj.config_file and safe_exists(Path(proj.config_file)))
+    if has_cfg:
+        base = ["docker", "compose", "-f", proj.config_file]
+        if action == "up":
+            return base + ["up", "-d"], f"Encender stack {proj.display_name}"
+        if action == "stop":
+            return base + ["stop"], f"Detener stack {proj.display_name}"
+        if action == "restart":
+            return base + ["restart"], f"Reiniciar stack {proj.display_name}"
+        if action == "logs":
+            return base + ["logs", "-f", "--tail", "120"], f"Logs de stack {proj.display_name}"
+        return None, ""
+
+    cnames = [c.name for c in proj.containers]
+    if not cnames:
+        return None, ""
+    if action == "up":
+        return ["docker", "start"] + cnames, f"Iniciar {', '.join(cnames)}"
+    if action == "stop":
+        return ["docker", "stop"] + cnames, f"Detener {', '.join(cnames)}"
+    if action == "restart":
+        return ["docker", "restart"] + cnames, f"Reiniciar {', '.join(cnames)}"
+    if action == "logs":
+        return ["docker", "logs", "-f", "--tail", "120", cnames[0]], f"Logs de {cnames[0]}"
+    return None, ""
+
+
+# ---------------------------------------------------------------------------
+# Static ANSI print (--once)
+# ---------------------------------------------------------------------------
+def print_once(cfg: DkConfig, only_active: bool = False) -> int:
+    mon = DockerMonitor(cfg)
+    snap = mon.refresh_fast(fetch_stats=True)
+
+    G = "\033[32m"
+    Y = "\033[33m"
+    D = "\033[90m"
+    C = "\033[36m"
+    B = "\033[1m"
+    R = "\033[0m"
+
+    mem_pct = (100.0 * snap.mem_used_bytes / snap.mem_total_bytes) if snap.mem_total_bytes else 0.0
+    disk_pct = (100.0 * snap.disk_used_bytes / snap.disk_total_bytes) if snap.disk_total_bytes else 0.0
+    hdr = (
+        f"{B}{C}{snap.hostname.upper()}{R} · "
+        f"RAM {format_bytes(snap.mem_used_bytes)}/{format_bytes(snap.mem_total_bytes)} ({mem_pct:.0f}%) · "
+        f"DISCO {format_bytes(snap.disk_used_bytes)}/{format_bytes(snap.disk_total_bytes)} ({disk_pct:.0f}%)"
+    )
+    if snap.vpn_summary:
+        hdr += f" · {G}{snap.vpn_summary}{R}"
+    print(hdr)
+
+    if snap.docker_error:
+        print(f"\033[31mERROR: {snap.docker_error}{R}", file=sys.stderr)
+        return 1
+
+    print(f"{B}{'PROYECTO':<24} {'ESTADO':<11} {'CONT.':<7} {'CPU':>7} {'RAM':>10}  {'PUERTOS':<24} ORIGEN{R}")
+    print("─" * 105)
+
+    projs = [p for p in snap.projects if (not only_active or p.running_count > 0)]
+    for p in projs:
+        if p.status_kind == "running":
+            sc, icon = G, "●"
+        elif p.status_kind == "partial":
+            sc, icon = Y, "◐"
+        else:
+            sc, icon = D, "○"
+
+        cpu_s = f"{p.cpu_pct:.1f}%" if p.running_count > 0 and p.has_stats else "-"
+        mem_s = format_bytes(p.mem_bytes) if p.running_count > 0 and p.has_stats else "-"
+        cnt_s = f"{p.running_count}/{p.total_count}"
+        print(
+            f"{p.display_name:<24.24} {sc}{icon} {p.status_label:<9}{R} {cnt_s:<7} "
+            f"{cpu_s:>7} {mem_s:>10}  {p.ports_summary:<24.24} {D}{p.origin_short(cfg.scan_dirs)}{R}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Interactive Curses TUI
+# ---------------------------------------------------------------------------
+@dataclass
+class RowItem:
+    project: ProjectInfo
+    container: ContainerInfo | None = None
+    is_last_child: bool = False
+
+
+class DkApp:
+    def __init__(self, cfg: DkConfig, only_active: bool = False) -> None:
+        self.cfg = cfg
+        self.monitor = DockerMonitor(cfg)
+        self.only_active = only_active
+        self.expanded: set[str] = set()
+        self.cursor = 0
+        self.scroll = 0
+        self.message = ""
+        self.message_ts = 0.0
+        self.show_help = False
+        self.lazydocker_bin = find_lazydocker()
+
+    def set_msg(self, text: str) -> None:
+        self.message = text
+        self.message_ts = time.time()
+
+    def build_rows(self, snap: HostSnapshot) -> list[RowItem]:
+        rows: list[RowItem] = []
+        for p in snap.projects:
+            if self.only_active and p.running_count == 0:
+                continue
+            rows.append(RowItem(project=p, container=None))
+            if p.name in self.expanded and p.containers:
+                last_idx = len(p.containers) - 1
+                for idx, c in enumerate(p.containers):
+                    rows.append(RowItem(project=p, container=c, is_last_child=(idx == last_idx)))
+        return rows
+
+    def run_external(self, stdscr: curses.window, cmd: list[str], title: str, pause_after: bool) -> None:
+        self.monitor.stop_background()
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            if title:
+                print(f"\n\033[1;36m=== {title} ===\033[0m\n", flush=True)
+            rc = 0
+            try:
+                res = subprocess.run(cmd)
+                rc = res.returncode
+            except KeyboardInterrupt:
+                rc = 0
+            if pause_after:
+                status_txt = "\033[32mOK\033[0m" if rc == 0 else f"\033[31mCódigo {rc}\033[0m"
+                print(f"\n--- Finalizado ({status_txt}). Pulsa Enter para volver a dk ---", end="", flush=True)
+                try:
+                    input()
+                except (EOFError, KeyboardInterrupt):
+                    pass
+        finally:
+            curses.reset_prog_mode()
+            curses.curs_set(0)
+            stdscr.clear()
+            stdscr.refresh()
+            self.monitor.refresh_fast(fetch_stats=False)
+            self.monitor.start_background(interval=4.0)
+
+    def confirm_prompt(self, stdscr: curses.window, prompt: str) -> bool:
+        h, w = stdscr.getmaxyx()
+        line = f" {prompt} [s/N]: "
+        try:
+            stdscr.move(h - 1, 0)
+            stdscr.clrtoeol()
+            stdscr.addnstr(h - 1, 0, line.ljust(max(1, w - 1)), max(1, w - 1), curses.color_pair(6) | curses.A_BOLD)
+            stdscr.refresh()
+        except curses.error:
+            pass
+        stdscr.timeout(-1)
+        ch = stdscr.getch()
+        stdscr.timeout(300)
+        return ch in (ord("s"), ord("S"), ord("y"), ord("Y"))
+
+    def draw_help(self, stdscr: curses.window) -> None:
+        h, w = stdscr.getmaxyx()
+        lines = [
+            f" ATAJOS DE dk-tui v{VERSION} (Visor de Contenedores Docker) ",
+            "",
+            "  ↑ / ↓  (o j / k)    Mover selección",
+            "  Enter / Espacio     Expandir o colapsar proyecto",
+            "  u                   Encender proyecto o contenedor",
+            "  s                   Detener proyecto o contenedor (pide confirmación)",
+            "  r                   Reiniciar proyecto o contenedor (pide confirmación)",
+            "  l                   Ver logs en vivo (Ctrl+C para volver)",
+            "  f                   Alternar filtro: Todos / Solo activos",
+            "  v                   Ejecutar comando de estado VPN (si está configurado)",
+            "  z                   Abrir lazydocker (q para volver a dk)",
+            "  R / F5              Actualizar ahora",
+            "  ? / Esc             Cerrar esta ayuda",
+            "  q                   Salir",
+        ]
+        box_w = min(w - 4, max(len(x) for x in lines) + 4)
+        box_h = min(h - 2, len(lines) + 2)
+        y0 = max(1, (h - box_h) // 2)
+        x0 = max(2, (w - box_w) // 2)
+        for i in range(box_h):
+            try:
+                stdscr.addnstr(y0 + i, x0, " " * box_w, box_w, curses.color_pair(5))
+            except curses.error:
+                pass
+        for idx, text in enumerate(lines[: box_h - 2]):
+            attr = (curses.color_pair(5) | curses.A_BOLD) if idx == 0 else curses.color_pair(5)
+            try:
+                stdscr.addnstr(y0 + 1 + idx, x0 + 2, text, box_w - 4, attr)
+            except curses.error:
+                pass
+
+    def draw(self, stdscr: curses.window, snap: HostSnapshot, rows: list[RowItem]) -> None:
+        h, w = stdscr.getmaxyx()
+        stdscr.erase()
+        if h < 8 or w < 48:
+            try:
+                stdscr.addnstr(0, 0, "Terminal muy pequeña para dk (mín 48x8)", max(1, w - 1))
+            except curses.error:
+                pass
+            stdscr.refresh()
+            return
+
+        mem_pct = (100.0 * snap.mem_used_bytes / snap.mem_total_bytes) if snap.mem_total_bytes else 0.0
+        disk_pct = (100.0 * snap.disk_used_bytes / snap.disk_total_bytes) if snap.disk_total_bytes else 0.0
+        active_projs = sum(1 for p in snap.projects if p.running_count > 0)
+        total_running = sum(p.running_count for p in snap.projects)
+        hdr = (
+            f" {snap.hostname.upper()} │ CPU {snap.cpu_pct:4.1f}% │ "
+            f"RAM {format_bytes(snap.mem_used_bytes)}/{format_bytes(snap.mem_total_bytes)} ({mem_pct:.0f}%) │ "
+            f"DISCO {disk_pct:.0f}% │ "
+            f"Activos: {active_projs} proy / {total_running} cont"
+        )
+        if snap.vpn_summary:
+            hdr += f" │ {snap.vpn_summary}"
+        try:
+            stdscr.addnstr(0, 0, hdr.ljust(w - 1), w - 1, curses.color_pair(4) | curses.A_BOLD)
+        except curses.error:
+            pass
+
+        filter_tag = " [SOLO ACTIVOS]" if self.only_active else ""
+        col_hdr = f" {'PROYECTO / CONTENEDOR':<28} {'ESTADO':<11} {'CONT.':<6} {'CPU':>6} {'RAM':>9}  {'PUERTOS':<22} ORIGEN{filter_tag}"
+        try:
+            stdscr.addnstr(2, 0, col_hdr, w - 1, curses.A_BOLD | curses.color_pair(3))
+            stdscr.addnstr(3, 0, "─" * (w - 1), w - 1, curses.color_pair(2))
+        except curses.error:
+            pass
+
+        body_top = 4
+        body_h = max(1, h - 6)
+
+        if snap.docker_error:
+            try:
+                stdscr.addnstr(body_top + 1, 2, f"ERROR: {snap.docker_error}", w - 4, curses.color_pair(7) | curses.A_BOLD)
+            except curses.error:
+                pass
+        elif not rows:
+            empty_msg = "No hay proyectos activos (pulsa [f] para ver todos)." if self.only_active else "No se detectaron proyectos Docker."
+            try:
+                stdscr.addnstr(body_top + 1, 2, empty_msg, w - 4, curses.color_pair(2))
+            except curses.error:
+                pass
+        else:
+            self.cursor = max(0, min(self.cursor, len(rows) - 1))
+            if self.cursor < self.scroll:
+                self.scroll = self.cursor
+            elif self.cursor >= self.scroll + body_h:
+                self.scroll = self.cursor - body_h + 1
+
+            visible = rows[self.scroll : self.scroll + body_h]
+            for idx, item in enumerate(visible):
+                y = body_top + idx
+                abs_idx = self.scroll + idx
+                is_sel = abs_idx == self.cursor
+
+                if item.container is None:
+                    p = item.project
+                    arrow = "▾" if (p.name in self.expanded and p.containers) else ("▸" if p.containers else "·")
+                    name_col = f"{arrow} {p.display_name}"
+                    if p.status_kind == "running":
+                        st_icon, st_color = "●", 1
+                    elif p.status_kind == "partial":
+                        st_icon, st_color = "◐", 6
+                    else:
+                        st_icon, st_color = "○", 2
+                    st_col = f"{st_icon} {p.status_label}"
+                    cnt_col = f"{p.running_count}/{p.total_count}"
+                    if p.running_count > 0:
+                        cpu_col = f"{p.cpu_pct:.1f}%" if p.has_stats else "..."
+                        ram_col = format_bytes(p.mem_bytes) if p.has_stats else "..."
+                    else:
+                        cpu_col, ram_col = "-", "-"
+                    ports_col = p.ports_summary
+                    origin_col = p.origin_short(self.cfg.scan_dirs)
+                else:
+                    c = item.container
+                    branch = "└─" if item.is_last_child else "├─"
+                    name_col = f"   {branch} {c.name}"
+                    if c.is_running:
+                        st_icon = "●"
+                        st_color = 7 if c.health == "unhealthy" else (6 if c.health == "starting" else 1)
+                        st_col = f"{st_icon} {c.health}"
+                        cpu_col = f"{c.cpu_pct:.1f}%" if c.has_stats else "..."
+                        ram_col = format_bytes(c.mem_bytes) if c.has_stats else "..."
+                    else:
+                        st_icon, st_color = "○", 2
+                        st_col = f"{st_icon} {c.state}"
+                        cpu_col, ram_col = "-", "-"
+                    cnt_col = ""
+                    ports_col = " ".join(c.ports_short[:3]) if c.ports_short else "interno"
+                    origin_col = c.status
+
+                line = (
+                    f" {name_col:<28.28} {st_col:<11.11} {cnt_col:<6.6} "
+                    f"{cpu_col:>6.6} {ram_col:>9.9}  {ports_col:<22.22} {origin_col}"
+                )
+                if is_sel:
+                    attr = curses.color_pair(5) | curses.A_BOLD
+                elif item.container is None:
+                    attr = curses.color_pair(st_color) | (curses.A_BOLD if item.project.running_count > 0 else 0)
+                else:
+                    attr = curses.color_pair(st_color)
+
+                try:
+                    stdscr.addnstr(y, 0, line.ljust(w - 1) if is_sel else line, w - 1, attr)
+                except curses.error:
+                    pass
+
+        if self.message and (time.time() - self.message_ts) < 5.0:
+            try:
+                stdscr.addnstr(h - 2, 0, f" {self.message}", w - 1, curses.color_pair(6))
+            except curses.error:
+                pass
+        else:
+            stats_hint = "" if snap.stats_loaded else " · cargando métricas CPU/RAM..."
+            hint = f" Mostrando {len(rows)} fila(s){stats_hint}"
+            try:
+                stdscr.addnstr(h - 2, 0, hint, w - 1, curses.color_pair(2))
+            except curses.error:
+                pass
+
+        lz_tag = " [z]Lazydocker" if self.lazydocker_bin else ""
+        vpn_tag = " [v]VPN" if self.cfg.vpn_status_cmd else ""
+        footer = f" [↑↓]Mover [Enter]Expandir [u]Encender [s]Detener [r]Reiniciar [l]Logs [f]Activos{vpn_tag}{lz_tag} [?]Ayuda [q]Salir"
+        try:
+            stdscr.addnstr(h - 1, 0, footer.ljust(w - 1), w - 1, curses.color_pair(4))
+        except curses.error:
+            pass
+
+        if self.show_help:
+            self.draw_help(stdscr)
+
+        stdscr.refresh()
+
+    def loop(self, stdscr: curses.window) -> int:
+        curses.curs_set(0)
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_GREEN, -1)
+        curses.init_pair(2, curses.COLOR_WHITE, -1)
+        curses.init_pair(3, curses.COLOR_CYAN, -1)
+        curses.init_pair(4, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        curses.init_pair(6, curses.COLOR_YELLOW, -1)
+        curses.init_pair(7, curses.COLOR_RED, -1)
+
+        stdscr.keypad(True)
+        stdscr.timeout(300)
+
+        self.monitor.refresh_fast(fetch_stats=False)
+        self.monitor.start_background(interval=4.0)
+
+        try:
+            while True:
+                snap = self.monitor.get_snapshot()
+                rows = self.build_rows(snap)
+                self.draw(stdscr, snap, rows)
+
+                ch = stdscr.getch()
+                if ch == -1 or ch == curses.KEY_RESIZE:
+                    continue
+
+                if self.show_help:
+                    if ch in (ord("?"), 27, ord("q"), ord("Q"), 10, 13, ord(" ")):
+                        self.show_help = False
+                    continue
+
+                if ch in (ord("q"), ord("Q")):
+                    return 0
+                if ch == ord("?"):
+                    self.show_help = True
+                    continue
+                if ch in (curses.KEY_UP, ord("k")):
+                    self.cursor = max(0, self.cursor - 1)
+                    continue
+                if ch in (curses.KEY_DOWN, ord("j")):
+                    if rows:
+                        self.cursor = min(len(rows) - 1, self.cursor + 1)
+                    continue
+                if ch == curses.KEY_PPAGE:
+                    self.cursor = max(0, self.cursor - 10)
+                    continue
+                if ch == curses.KEY_NPAGE and rows:
+                    self.cursor = min(len(rows) - 1, self.cursor + 10)
+                    continue
+                if ch == curses.KEY_HOME:
+                    self.cursor = 0
+                    continue
+                if ch == curses.KEY_END and rows:
+                    self.cursor = len(rows) - 1
+                    continue
+                if ch in (ord("f"), ord("F")):
+                    self.only_active = not self.only_active
+                    self.cursor = 0
+                    self.scroll = 0
+                    self.set_msg("Filtro: solo activos" if self.only_active else "Filtro: todos los proyectos")
+                    continue
+                if ch in (ord("R"), curses.KEY_F5):
+                    self.monitor.refresh_fast(fetch_stats=False)
+                    self.set_msg("Actualizado.")
+                    continue
+                if ch in (ord("z"), ord("Z")):
+                    if not self.lazydocker_bin:
+                        self.set_msg("lazydocker no está instalado en este equipo.")
+                        continue
+                    self.run_external(stdscr, [self.lazydocker_bin], "", pause_after=False)
+                    continue
+                if ch in (ord("v"), ord("V")):
+                    if self.cfg.vpn_status_cmd:
+                        self.run_external(stdscr, self.cfg.vpn_status_cmd, "Estado VPN", pause_after=True)
+                    else:
+                        self.set_msg("No hay vpn_status_cmd configurado en ~/.config/dk/config.json.")
+                    continue
+
+                if not rows:
+                    continue
+                sel = rows[min(self.cursor, len(rows) - 1)]
+
+                if ch in (10, 13, curses.KEY_ENTER, ord(" "), curses.KEY_RIGHT):
+                    if sel.container is None:
+                        if sel.project.containers:
+                            if sel.project.name in self.expanded:
+                                self.expanded.remove(sel.project.name)
+                            else:
+                                self.expanded.add(sel.project.name)
+                        else:
+                            self.set_msg(f"{sel.project.display_name} está en down (sin contenedores creados). Pulsa [u] para encender.")
+                    continue
+
+                if ch == curses.KEY_LEFT:
+                    if sel.project.name in self.expanded:
+                        self.expanded.remove(sel.project.name)
+                        for idx, r in enumerate(rows):
+                            if r.container is None and r.project.name == sel.project.name:
+                                self.cursor = idx
+                                break
+                    continue
+
+                action_map = {
+                    ord("u"): ("up", False),
+                    ord("U"): ("up", False),
+                    ord("s"): ("stop", True),
+                    ord("S"): ("stop", True),
+                    ord("r"): ("restart", True),
+                    ord("l"): ("logs", False),
+                    ord("L"): ("logs", False),
+                }
+                if ch in action_map:
+                    act, need_confirm = action_map[ch]
+                    cmd, desc = build_action_command(act, sel.project, sel.container, self.cfg)
+                    if not cmd:
+                        self.set_msg("Acción no disponible para el elemento seleccionado.")
+                        continue
+                    if need_confirm and not self.confirm_prompt(stdscr, f"¿Confirmas: {desc}?"):
+                        self.set_msg("Operación cancelada.")
+                        continue
+                    pause = act != "logs"
+                    self.run_external(stdscr, cmd, desc, pause_after=pause)
+                    self.set_msg(f"Ejecutado: {desc}")
+        finally:
+            self.monitor.stop_background()
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+def main() -> int:
+    cfg = load_config()
+    parser = argparse.ArgumentParser(
+        prog="dk",
+        description="dk-tui: Visor de Terminal de Contenedores Docker agrupado por proyecto + Lazydocker.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Opcional: alias SSH remoto (configurado en ~/.ssh/config o ~/.config/dk/config.json) o 'ls'",
+    )
+    parser.add_argument(
+        "-1", "--once",
+        action="store_true",
+        help="Mostrar tabla compacta una sola vez por consola y salir",
+    )
+    parser.add_argument(
+        "-a", "--active",
+        action="store_true",
+        help="Mostrar solo proyectos activos al iniciar",
+    )
+    parser.add_argument(
+        "-V", "--version",
+        action="version",
+        version=f"dk-tui {VERSION}",
+    )
+    args = parser.parse_args()
+
+    if args.target and args.target.lower() in ("ls", "list"):
+        args.once = True
+        args.target = None
+
+    if args.target:
+        key = args.target.lower()
+        ssh_target = cfg.remote_hosts.get(key, args.target)
+        remote_cmd = ["$HOME/.local/bin/dk"]
+        if args.once:
+            remote_cmd.append("--once")
+        if args.active:
+            remote_cmd.append("--active")
+        ssh_cmd = ["ssh", ssh_target, " ".join(remote_cmd)] if args.once else ["ssh", "-t", ssh_target, " ".join(remote_cmd)]
+        return subprocess.run(ssh_cmd).returncode
+
+    if args.once or not sys.stdout.isatty():
+        return print_once(cfg, only_active=args.active)
+
+    app = DkApp(cfg, only_active=args.active)
+    try:
+        return curses.wrapper(app.loop)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
