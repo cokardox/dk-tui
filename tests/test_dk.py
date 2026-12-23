@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
 import re
 import tempfile
 import unittest
@@ -60,6 +61,15 @@ services:
             self.assertEqual(count, 2)
             self.assertEqual(ports, [":8978(host)"])
             self.assertTrue(is_host)
+
+    def test_is_tty_alive_returns_false_for_pipe(self) -> None:
+        r_fd, w_fd = os.pipe()
+        try:
+            self.assertFalse(self.dk.is_tty_alive(r_fd))
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+        self.assertFalse(self.dk.is_tty_alive(-1))
 
     def test_no_sensitive_data_in_repo(self) -> None:
         """Guarantee no private IPs, credentials, tokens or hardcoded home paths leak into Git."""

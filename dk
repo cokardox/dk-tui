@@ -24,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 CONFIG_PATH = Path.home() / ".config" / "dk" / "config.json"
 
@@ -1113,17 +1114,45 @@ class DkApp:
         stdscr.keypad(True)
         stdscr.timeout(300)
 
+        stop_requested = False
+
+        def _handle_exit_signal(_signum: int, _frame: object) -> None:
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_hup = signal.getsignal(signal.SIGHUP)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGHUP, _handle_exit_signal)
+        signal.signal(signal.SIGTERM, _handle_exit_signal)
+
         self.monitor.refresh_fast(fetch_stats=False)
         self.monitor.start_background(interval=4.0)
 
+        fast_err_streak = 0
         try:
-            while True:
+            while not stop_requested:
+                if not is_tty_alive(0):
+                    return 0
+
                 snap = self.monitor.get_snapshot()
                 rows = self.build_rows(snap)
                 self.draw(stdscr, snap, rows)
 
+                t_before = time.monotonic()
                 ch = stdscr.getch()
-                if ch == -1 or ch == curses.KEY_RESIZE:
+                elapsed = time.monotonic() - t_before
+
+                if ch == -1:
+                    # Si el PTY cerró sin SIGHUP, getch() retorna -1 en ~0ms en lugar de esperar 300ms
+                    if elapsed < 0.05:
+                        fast_err_streak += 1
+                        if fast_err_streak >= 8:
+                            return 0
+                    else:
+                        fast_err_streak = 0
+                    continue
+                fast_err_streak = 0
+                if ch == curses.KEY_RESIZE:
                     continue
 
                 if self.show_help:
@@ -1225,6 +1254,19 @@ class DkApp:
                     self.set_msg(f"Ejecutado: {desc}")
         finally:
             self.monitor.stop_background()
+            signal.signal(signal.SIGHUP, prev_hup)
+            signal.signal(signal.SIGTERM, prev_term)
+
+
+def is_tty_alive(fd: int = 0) -> bool:
+    """Devuelve False si el terminal controlador (PTY) fue cerrado o desconectado."""
+    try:
+        if not os.isatty(fd):
+            return False
+        os.tcgetpgrp(fd)
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------------------
